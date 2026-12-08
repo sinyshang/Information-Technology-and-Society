@@ -1,0 +1,1784 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" style="--primary: #1e3a5f; --primary-dark: #152944; --primary-light: #dce7f5; --primary-border: #9fb8d9; --page-bg: #e5ebf3;"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'Error',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'Error',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var isUpdatingSelection = false;
+  var lastSelectionText = '';
+
+  function buildFullTextWithTags(selection, fallbackText) {
+    if (!selection || !selection.rangeCount || !document.body) {
+      return '<selection-tag>' + fallbackText + '</selection-tag>';
+    }
+    var originalRange = selection.getRangeAt(0).cloneRange();
+    var isBackward =
+      Boolean(selection.anchorNode) &&
+      (selection.anchorNode !== originalRange.startContainer ||
+        selection.anchorOffset !== originalRange.startOffset);
+    var startTag = document.createTextNode('<selection-tag>');
+    var endTag = document.createTextNode('</selection-tag>');
+    isUpdatingSelection = true;
+    var result = '<selection-tag>' + fallbackText + '</selection-tag>';
+    try {
+      var range = selection.getRangeAt(0);
+      var endRange = range.cloneRange();
+      endRange.collapse(false);
+      endRange.insertNode(endTag);
+      var startRange = range.cloneRange();
+      startRange.collapse(true);
+      startRange.insertNode(startTag);
+      var bodyText = document.body.innerText || document.body.textContent || '';
+      if (bodyText) {
+        result = bodyText;
+      }
+    } catch (err) {
+      result = '<selection-tag>' + fallbackText + '</selection-tag>';
+    }
+    if (startTag.parentNode) {
+      startTag.parentNode.removeChild(startTag);
+    }
+    if (endTag.parentNode) {
+      endTag.parentNode.removeChild(endTag);
+    }
+    try {
+      selection.removeAllRanges();
+      if (isBackward && typeof selection.setBaseAndExtent === 'function') {
+        selection.setBaseAndExtent(
+          originalRange.endContainer,
+          originalRange.endOffset,
+          originalRange.startContainer,
+          originalRange.startOffset
+        );
+      } else {
+        selection.addRange(originalRange);
+      }
+    } catch (err) {}
+    isUpdatingSelection = false;
+    return result;
+  }
+
+  function reportSelection() {
+    if (isUpdatingSelection) {
+      return;
+    }
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    var text = selection ? String(selection.toString()).trim() : '';
+    if (!text || !selection || selection.isCollapsed) {
+      if (lastSelectionText) {
+        lastSelectionText = '';
+        window.parent.postMessage({ type: 'bard-code-preview-selection-cleared' }, '*');
+      }
+      return;
+    }
+    if (text === lastSelectionText) {
+      return;
+    }
+    lastSelectionText = text;
+    var truncated = text.slice(0, 2000);
+    var fullTextWithTags = buildFullTextWithTags(selection, truncated);
+    window.parent.postMessage(
+      {
+        type: 'bard-code-preview-selection',
+        text: truncated,
+        fullTextWithTags: fullTextWithTags
+      },
+      '*'
+    );
+  }
+
+  document.addEventListener('mouseup', function() {
+    setTimeout(reportSelection, 0);
+  });
+  document.addEventListener('keyup', function(e) {
+    if (e.key === 'Escape') {
+      if (typeof window.getSelection === 'function') {
+        var sel = window.getSelection();
+        if (sel && sel.rangeCount > 0) {
+          sel.removeAllRanges();
+        }
+      }
+      if (lastSelectionText) {
+        lastSelectionText = '';
+        window.parent.postMessage({ type: 'bard-code-preview-selection-cleared' }, '*');
+      }
+      return;
+    }
+    reportSelection();
+  });
+  document.addEventListener('selectionchange', function() {
+    if (isUpdatingSelection) {
+      return;
+    }
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    if (lastSelectionText && (!selection || selection.isCollapsed || !String(selection.toString()).trim())) {
+      reportSelection();
+    }
+  });
+  window.addEventListener('message', function(e) {
+    if (e.data && e.data.type === 'bard-code-preview-clear-selection') {
+      lastSelectionText = '';
+      if (typeof window.getSelection === 'function') {
+        var sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+        }
+      }
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>115-1 期末專題發表與互評專區</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- SheetJS for parsing Excel (.xlsx/.xls) rubric files -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <style>
+    :root {
+      --primary: #1e3a5f;
+      --primary-dark: #152944;
+      --primary-light: #dce7f5;
+      --primary-border: #9fb8d9;
+      --page-bg: #e5ebf3;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      background-color: var(--page-bg);
+      color: #1e293b;
+    }
+    .theme-bg { background-color: var(--primary); }
+    .theme-hero {
+      background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
+    }
+    .theme-text { color: var(--primary); }
+    .theme-light-bg { background-color: var(--primary-light); }
+    .theme-border { border-color: var(--primary-border); }
+    .theme-top-accent { border-top: 4px solid var(--primary); }
+
+    /* 編輯模式下的可編輯區塊提示 */
+    body.is-editing [contenteditable="true"] {
+      outline: 2px dashed #3b82f6;
+      outline-offset: 3px;
+      border-radius: 6px;
+      background-color: rgba(255, 255, 255, 0.9);
+      color: #0f172a;
+      cursor: text;
+      transition: all 0.15s ease;
+    }
+    body.is-editing [contenteditable="true"]:focus {
+      outline: 2px solid #2563eb;
+      background-color: #ffffff;
+    }
+
+    /* 評分規準表樣式 */
+    .rubric-table-wrapper table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.95rem;
+      line-height: 1.6;
+    }
+    .rubric-table-wrapper th,
+    .rubric-table-wrapper td {
+      border: 1px solid #cbd5e1;
+      padding: 12px 16px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .rubric-table-wrapper tr:first-child th,
+    .rubric-table-wrapper tr:first-child td {
+      background-color: var(--primary);
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .rubric-table-wrapper tr:nth-child(even) {
+      background-color: #f1f5f9;
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.fixed{position:fixed}.sticky{position:sticky}.inset-0{inset:0px}.top-0{top:0px}.z-30{z-index:30}.z-50{z-index:50}.mx-auto{margin-left:auto;margin-right:auto}.mr-1{margin-right:0.25rem}.mt-0\.5{margin-top:0.125rem}.mt-12{margin-top:3rem}.mt-3{margin-top:0.75rem}.mt-4{margin-top:1rem}.mt-5{margin-top:1.25rem}.mb-1\.5{margin-bottom:0.375rem}.mb-3{margin-bottom:0.75rem}.mb-4{margin-bottom:1rem}.mb-8{margin-bottom:2rem}.mb-1{margin-bottom:0.25rem}.mb-6{margin-bottom:1.5rem}.mt-1{margin-top:0.25rem}.mt-8{margin-top:2rem}.line-clamp-2{overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}.line-clamp-3{overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3}.block{display:block}.inline-block{display:inline-block}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.hidden{display:none}.h-3\.5{height:0.875rem}.h-4{height:1rem}.h-5{height:1.25rem}.h-\[380px\]{height:380px}.h-\[460px\]{height:460px}.h-1\.5{height:0.375rem}.h-6{height:1.5rem}.h-\[520px\]{height:520px}.min-h-screen{min-height:100vh}.w-3\.5{width:0.875rem}.w-4{width:1rem}.w-5{width:1.25rem}.w-full{width:100%}.w-2{width:0.5rem}.w-1\.5{width:0.375rem}.w-2\.5{width:0.625rem}.w-60{width:15rem}.max-w-7xl{max-width:80rem}.max-w-lg{max-width:32rem}.max-w-3xl{max-width:48rem}.max-w-xl{max-width:36rem}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.cursor-pointer{cursor:pointer}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-center{align-items:center}.justify-end{justify-content:flex-end}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1{gap:0.25rem}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-3{gap:0.75rem}.gap-4{gap:1rem}.gap-5{gap:1.25rem}.gap-2\.5{gap:0.625rem}.gap-6{gap:1.5rem}.space-y-3 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.75rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.75rem * var(--tw-space-y-reverse))}.overflow-x-auto{overflow-x:auto}.whitespace-nowrap{white-space:nowrap}.rounded{border-radius:0.25rem}.rounded-2xl{border-radius:1rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-md{border-radius:0.375rem}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-2{border-width:2px}.border-b{border-bottom-width:1px}.border-t{border-top-width:1px}.border-dashed{border-style:dashed}.border-blue-200{--tw-border-opacity:1;border-color:rgb(191 219 254 / var(--tw-border-opacity, 1))}.border-emerald-200{--tw-border-opacity:1;border-color:rgb(167 243 208 / var(--tw-border-opacity, 1))}.border-slate-100{--tw-border-opacity:1;border-color:rgb(241 245 249 / var(--tw-border-opacity, 1))}.border-slate-200{--tw-border-opacity:1;border-color:rgb(226 232 240 / var(--tw-border-opacity, 1))}.border-slate-700{--tw-border-opacity:1;border-color:rgb(51 65 85 / var(--tw-border-opacity, 1))}.border-white\/10{border-color:rgb(255 255 255 / 0.1)}.border-white\/15{border-color:rgb(255 255 255 / 0.15)}.border-white\/20{border-color:rgb(255 255 255 / 0.2)}.border-white\/25{border-color:rgb(255 255 255 / 0.25)}.border-white\/30{border-color:rgb(255 255 255 / 0.3)}.border-slate-300\/70{border-color:rgb(203 213 225 / 0.7)}.border-slate-300\/80{border-color:rgb(203 213 225 / 0.8)}.border-emerald-300{--tw-border-opacity:1;border-color:rgb(110 231 183 / var(--tw-border-opacity, 1))}.border-slate-300{--tw-border-opacity:1;border-color:rgb(203 213 225 / var(--tw-border-opacity, 1))}.border-slate-400{--tw-border-opacity:1;border-color:rgb(148 163 184 / var(--tw-border-opacity, 1))}.bg-\[\#1e3a5f\]{--tw-bg-opacity:1;background-color:rgb(30 58 95 / var(--tw-bg-opacity, 1))}.bg-\[\#1f2937\]{--tw-bg-opacity:1;background-color:rgb(31 41 55 / var(--tw-bg-opacity, 1))}.bg-\[\#2f524f\]{--tw-bg-opacity:1;background-color:rgb(47 82 79 / var(--tw-bg-opacity, 1))}.bg-\[\#4c3b71\]{--tw-bg-opacity:1;background-color:rgb(76 59 113 / var(--tw-bg-opacity, 1))}.bg-\[\#7c2d12\]{--tw-bg-opacity:1;background-color:rgb(124 45 18 / var(--tw-bg-opacity, 1))}.bg-blue-50\/60{background-color:rgb(239 246 255 / 0.6)}.bg-blue-600{--tw-bg-opacity:1;background-color:rgb(37 99 235 / var(--tw-bg-opacity, 1))}.bg-emerald-50\/60{background-color:rgb(236 253 245 / 0.6)}.bg-emerald-600{--tw-bg-opacity:1;background-color:rgb(5 150 105 / var(--tw-bg-opacity, 1))}.bg-rose-500\/90{background-color:rgb(244 63 94 / 0.9)}.bg-sky-500{--tw-bg-opacity:1;background-color:rgb(14 165 233 / var(--tw-bg-opacity, 1))}.bg-slate-100{--tw-bg-opacity:1;background-color:rgb(241 245 249 / var(--tw-bg-opacity, 1))}.bg-slate-800{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.bg-slate-900\/25{background-color:rgb(15 23 42 / 0.25)}.bg-slate-900\/60{background-color:rgb(15 23 42 / 0.6)}.bg-slate-900\/95{background-color:rgb(15 23 42 / 0.95)}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-white\/10{background-color:rgb(255 255 255 / 0.1)}.bg-white\/15{background-color:rgb(255 255 255 / 0.15)}.bg-slate-200\/80{background-color:rgb(226 232 240 / 0.8)}.bg-white\/70{background-color:rgb(255 255 255 / 0.7)}.bg-slate-50{--tw-bg-opacity:1;background-color:rgb(248 250 252 / var(--tw-bg-opacity, 1))}.bg-blue-50{--tw-bg-opacity:1;background-color:rgb(239 246 255 / var(--tw-bg-opacity, 1))}.bg-white\/80{background-color:rgb(255 255 255 / 0.8)}.bg-slate-900{--tw-bg-opacity:1;background-color:rgb(15 23 42 / var(--tw-bg-opacity, 1))}.bg-emerald-50{--tw-bg-opacity:1;background-color:rgb(236 253 245 / var(--tw-bg-opacity, 1))}.bg-blue-100{--tw-bg-opacity:1;background-color:rgb(219 234 254 / var(--tw-bg-opacity, 1))}.bg-emerald-100{--tw-bg-opacity:1;background-color:rgb(209 250 229 / var(--tw-bg-opacity, 1))}.bg-emerald-300{--tw-bg-opacity:1;background-color:rgb(110 231 183 / var(--tw-bg-opacity, 1))}.p-1{padding:0.25rem}.p-4{padding:1rem}.p-6{padding:1.5rem}.p-5{padding:1.25rem}.px-1\.5{padding-left:0.375rem;padding-right:0.375rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.px-4{padding-left:1rem;padding-right:1rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-6{padding-top:1.5rem;padding-bottom:1.5rem}.py-8{padding-top:2rem;padding-bottom:2rem}.pb-3{padding-bottom:0.75rem}.pt-3{padding-top:0.75rem}.pt-6{padding-top:1.5rem}.pb-4{padding-bottom:1rem}.text-center{text-align:center}.font-mono{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xs{font-size:0.75rem;line-height:1rem}.text-2xl{font-size:1.5rem;line-height:2rem}.text-base{font-size:1rem;line-height:1.5rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.font-bold{font-weight:700}.font-medium{font-weight:500}.font-semibold{font-weight:600}.font-extrabold{font-weight:800}.uppercase{text-transform:uppercase}.leading-relaxed{line-height:1.625}.tracking-wide{letter-spacing:0.025em}.tracking-wider{letter-spacing:0.05em}.text-blue-600{--tw-text-opacity:1;color:rgb(37 99 235 / var(--tw-text-opacity, 1))}.text-sky-200{--tw-text-opacity:1;color:rgb(186 230 253 / var(--tw-text-opacity, 1))}.text-sky-300{--tw-text-opacity:1;color:rgb(125 211 252 / var(--tw-text-opacity, 1))}.text-slate-100{--tw-text-opacity:1;color:rgb(241 245 249 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-300{--tw-text-opacity:1;color:rgb(203 213 225 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-slate-600{--tw-text-opacity:1;color:rgb(71 85 105 / var(--tw-text-opacity, 1))}.text-slate-800{--tw-text-opacity:1;color:rgb(30 41 59 / var(--tw-text-opacity, 1))}.text-slate-900{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.text-slate-950{--tw-text-opacity:1;color:rgb(2 6 23 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.text-white\/85{color:rgb(255 255 255 / 0.85)}.text-slate-100\/90{color:rgb(241 245 249 / 0.9)}.text-slate-500{--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.text-blue-900{--tw-text-opacity:1;color:rgb(30 58 138 / var(--tw-text-opacity, 1))}.text-emerald-800{--tw-text-opacity:1;color:rgb(6 95 70 / var(--tw-text-opacity, 1))}.text-slate-700{--tw-text-opacity:1;color:rgb(51 65 85 / var(--tw-text-opacity, 1))}.text-emerald-700{--tw-text-opacity:1;color:rgb(4 120 87 / var(--tw-text-opacity, 1))}.text-blue-800{--tw-text-opacity:1;color:rgb(30 64 175 / var(--tw-text-opacity, 1))}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-md{--tw-shadow:0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 4px 6px -1px var(--tw-shadow-color), 0 2px 4px -2px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-lg{--tw-shadow:0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 10px 15px -3px var(--tw-shadow-color), 0 4px 6px -4px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.ring-2{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color);box-shadow:var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000)}.ring-white\/70{--tw-ring-color:rgb(255 255 255 / 0.7)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition{transition-property:color, background-color, border-color, fill, stroke, opacity, box-shadow, transform, filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-transform{transition-property:transform;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.hover\:border-blue-500:hover{--tw-border-opacity:1;border-color:rgb(59 130 246 / var(--tw-border-opacity, 1))}.hover\:bg-blue-700:hover{--tw-bg-opacity:1;background-color:rgb(29 78 216 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-500:hover{--tw-bg-opacity:1;background-color:rgb(16 185 129 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-700:hover{--tw-bg-opacity:1;background-color:rgb(4 120 87 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-100:hover{--tw-bg-opacity:1;background-color:rgb(241 245 249 / var(--tw-bg-opacity, 1))}.hover\:bg-white\/10:hover{background-color:rgb(255 255 255 / 0.1)}.hover\:bg-white\/20:hover{background-color:rgb(255 255 255 / 0.2)}.hover\:bg-white\/15:hover{background-color:rgb(255 255 255 / 0.15)}.hover\:bg-emerald-100:hover{--tw-bg-opacity:1;background-color:rgb(209 250 229 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-50:hover{--tw-bg-opacity:1;background-color:rgb(248 250 252 / var(--tw-bg-opacity, 1))}.hover\:text-slate-600:hover{--tw-text-opacity:1;color:rgb(71 85 105 / var(--tw-text-opacity, 1))}.hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.hover\:underline:hover{-webkit-text-decoration-line:underline;text-decoration-line:underline}.hover\:opacity-90:hover{opacity:0.9}.hover\:shadow-xl:hover{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.focus\:ring-2:focus{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color);box-shadow:var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000)}.focus\:ring-blue-500:focus{--tw-ring-opacity:1;--tw-ring-color:rgb(59 130 246 / var(--tw-ring-opacity, 1))}.focus\:ring-emerald-500:focus{--tw-ring-opacity:1;--tw-ring-color:rgb(16 185 129 / var(--tw-ring-opacity, 1))}.group:hover .group-hover\:translate-x-1{--tw-translate-x:0.25rem;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.group:hover .group-hover\:text-blue-700{--tw-text-opacity:1;color:rgb(29 78 216 / var(--tw-text-opacity, 1))}@media (min-width: 640px){.sm\:h-\[520px\]{height:520px}.sm\:flex-1{flex:1 1 0%}.sm\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:p-8{padding:2rem}.sm\:p-7{padding:1.75rem}.sm\:px-6{padding-left:1.5rem;padding-right:1.5rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-base{font-size:1rem;line-height:1.5rem}.sm\:text-2xl{font-size:1.5rem;line-height:2rem}}@media (min-width: 768px){.md\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}}@media (min-width: 1024px){.lg\:col-span-5{grid-column:span 5 / span 5}.lg\:col-span-7{grid-column:span 7 / span 7}.lg\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.lg\:grid-cols-12{grid-template-columns:repeat(12, minmax(0, 1fr))}}</style></head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- 頂部公告與助教控制列 -->
+  <header class="theme-bg text-white sticky top-0 z-30 shadow-md">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3 flex-wrap">
+        <span class="bg-white/15 border border-white/25 text-white text-xs font-bold px-2.5 py-1 rounded-md tracking-wide" id="header-badge" data-edit-key="courseBadge">115-1 期末專題發表與互評專區</span>
+        <div class="text-sm text-slate-100 flex items-center gap-1.5">
+          <span class="font-medium text-white/85">互評截止時間：</span>
+          <span id="header-deadline" class="bg-rose-500/90 text-white px-2.5 py-0.5 rounded-full text-xs font-bold shadow-sm" data-edit-key="deadline">今日 12:00 前</span>
+        </div>
+      </div>
+
+      <!-- 助教操作按鈕區（匯出學生版時會自動移除） -->
+      
+    </div>
+
+    <!-- 編輯模式工具列（僅在開啟編輯模式時顯示） -->
+    
+
+    <!-- 分頁導覽列 -->
+    <nav class="bg-slate-900/25 border-t border-white/10 overflow-x-auto backdrop-blur-sm">
+      <div id="nav-tabs" class="max-w-7xl mx-auto px-4 sm:px-6 flex items-center gap-1.5 py-2 whitespace-nowrap">
+        <button onclick="switchTab('overview')" class="px-3.5 py-1.5 rounded-lg text-sm font-semibold transition flex items-center gap-1.5 bg-white text-slate-900 shadow-sm">
+          <span>總覽首頁</span>
+        </button>
+      
+          <button onclick="switchTab(1)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 1 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        
+          <button onclick="switchTab(2)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 2 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        
+          <button onclick="switchTab(3)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 3 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        
+          <button onclick="switchTab(4)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 4 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        
+          <button onclick="switchTab(5)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 5 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        
+          <button onclick="switchTab(6)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 6 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        
+          <button onclick="switchTab(7)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 7 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        
+          <button onclick="switchTab(8)" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 text-white/85 hover:bg-white/15 hover:text-white">
+            <span>第 8 組</span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
+          </button>
+        </div>
+    </nav>
+  </header>
+
+  <!-- 主要內容區 -->
+  <main id="app-main" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8">
+        <section class="theme-hero text-white rounded-2xl p-6 sm:p-8 mb-8 shadow-lg">
+          <div class="max-w-3xl">
+            <span class="inline-block text-xs font-bold bg-white/15 border border-white/25 text-white px-2.5 py-0.5 rounded uppercase tracking-wider mb-3">期末成果發表總覽</span>
+            <h1 class="text-2xl sm:text-3xl font-extrabold text-white mb-3" data-edit-key="courseTitle">115-1 期末專題發表與互評專區</h1>
+            <p class="text-sm sm:text-base text-slate-100/90 leading-relaxed" data-edit-key="overviewSubtitle">請點選下方各組分頁瀏覽簡報內容，並於右側（或下方）填寫該組的同儕互評表單。</p>
+          </div>
+        </section>
+
+        <section>
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-lg font-extrabold text-slate-800 flex items-center gap-2">
+              <span class="w-2 h-5 rounded-full theme-bg"></span>
+              <span>各組報告傳送門（共 8 組）</span>
+            </h2>
+            <span class="text-xs font-medium text-slate-600 bg-white/70 px-2.5 py-1 rounded-full border border-slate-300/70">點擊卡片進入該組專屬頁面</span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+            
+          <div onclick="switchTab(1)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 1 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">Smart Household Waste Recycling with AI</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：鄭富財</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">This project addresses upstream household waste sorting inefficiencies in Taiwan through a 14-variable causal loop diagram, identifying sorting accuracy as the primary leverage point to break throwaway habits and overcome educational delays. After cross-checking media claims regarding AI sorting accuracy against academic literature, the team proposes a sustainable solution combining a point-of-disposal mobile AI assistant, camera- and weight-equipped smart community bins, and a GIS feedback dashboard. Finally, the report evaluates SDG impacts alongside privacy, algorithmic bias, accountability, and cybersecurity risks with human-in-the-loop safeguards.</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          <div onclick="switchTab(2)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 2 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">夜市垃圾</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：陳昱至、楊佳皓、紀韋廷、孫輊宸</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">本報告針對夜市垃圾問題，界定系統邊界並查證網路報導的演算法偏見。透過因果迴路圖選定「源頭減量意識」與「AI偵測」為槓桿點，提出邊緣影像辨識垃圾桶與AI動態清運排程解方，並反思人文倫理裁量。</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          <div onclick="switchTab(3)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 3 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">行人路障與無障礙陷阱</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：林定緯、陳淯聖、劉翊蓁、楊鈞皓</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">本報告聚焦斷頭人行道與佔用迫使行人走上車道之風險，以系統圖分析陳情延遲，並引據文獻闢謠道路縮減增車禍之偏見報導。全案以AI回報App與GIS熱點分析為槓桿點，結合安全導航改善危險路段。</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          <div onclick="switchTab(4)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 4 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">空氣汙染-公民科學與開源互動平臺</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：李珮綺、黃郁晴、石語婷、劉嘉銘</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">本報告針對都市空污問題，界定涵蓋環境、社會與制度的系統邊界，並查證媒體誇大植物淨化空氣之偏誤。全案以公民協作開源互動平台為槓桿點，結合AI圖文分析與官方測站打造空污地圖，推動治理並防範假資料與資安風險。</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          <div onclick="switchTab(5)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 5 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">空氣汙染</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：沈承皓、楊翔任、唐盛昱、莊哲昇</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">本報告界定台中市交通移動源與呼吸帶空污為系統邊界，查證媒體誤用氣象預測圖之偏誤，並以「交通壅塞度」為槓桿點。全案整合路側感測、GIS與AI推出避霾導航與動態綠燈波，並評估永續與隱私風險。</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          <div onclick="switchTab(6)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 6 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">AI 工具造成溫室效應的科技解決方案——AI 算力碳足跡即時監測網站</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：黃皇賓
+白智連
+蔡妙慧
+文子聰</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">本報告針對AI算力耗能與溫室效應，建立系統動力學模型並辨證AI能耗偽科學報導，以養成低碳使用習慣為槓桿點。團隊開發算力碳足跡即時監測網站，串接台灣排碳係數具象化能耗，遏止數位垃圾並評估偏見風險。</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          <div onclick="switchTab(7)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 7 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">臺中空氣汙染對健康狀態的影響</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：陳鼎璿
+徐亦玄
+呂睿騰
+蔡惠卿</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">本報告從台中居民空污過敏出發，釐清空污對健康與勞動力的因果迴路，並查證媒體誇大盆栽淨化空氣之偏誤。全案運用自迭代AI設計家電中控系統，結合AQI與行事曆優化清淨效率，並透過分享平台協助溯源。</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          <div onclick="switchTab(8)" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">第 8 組</span>
+                <div class="flex items-center gap-1.5"><span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span></div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">遊蕩犬貓與野生動物保育衝突</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：許芯韶 范歆 黃宥鈞 賈馥宇</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">本報告探討戶外餵食與遊蕩犬貓獵捕野生動物之衝突，並辨證媒體盲目吹捧TNR減量之偽科學迷思。全案以「AI影像監測」為槓桿點，結合邊緣相機、聲光驅離、GIS熱區與AI派工，精準引導移除資源。</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        
+          </div>
+        </section>
+      </main>
+
+  <!-- 頁尾 -->
+  <footer class="bg-slate-800 text-slate-300 border-t border-slate-700 mt-12">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs">
+      <span id="footer-title" class="font-semibold text-white" data-edit-key="courseTitle">115-1 期末專題發表與互評專區</span>
+      <span>提示：若無法檢視簡報或表單，請確認已登入學校 Google 帳號或聯繫助教開啟共用權限。</span>
+    </div>
+  </footer>
+
+  <!-- 匯出與下載彈跳視窗（匯出學生版時會自動移除） -->
+  
+
+  <!-- 嵌入式資料狀態（匯出時會自動覆寫此區塊） -->
+  <script id="embedded-state" type="application/json">{"courseBadge":"115-1 期末專題發表與互評專區","courseTitle":"115-1 期末專題發表與互評專區","overviewSubtitle":"請點選下方各組分頁瀏覽簡報內容，並於右側（或下方）填寫該組的同儕互評表單。","deadline":"今日 12:00 前","theme":{"primary":"#1e3a5f","light":"#dce7f5","border":"#9fb8d9","dark":"#152944","pageBg":"#e5ebf3"},"layout":"side","rubricUrl":"https://docs.google.com/spreadsheets/d/1SYfUJNptexHHrH1IUYJbXGbV9DVwe1CAGfzv7Ijm6nk/preview","rubricHtml":"","rubricFileName":"","groups":[{"id":1,"name":"第 1 組","title":"Smart Household Waste Recycling with AI","members":"鄭富財","abstract":"This project addresses upstream household waste sorting inefficiencies in Taiwan through a 14-variable causal loop diagram, identifying sorting accuracy as the primary leverage point to break throwaway habits and overcome educational delays. After cross-checking media claims regarding AI sorting accuracy against academic literature, the team proposes a sustainable solution combining a point-of-disposal mobile AI assistant, camera- and weight-equipped smart community bins, and a GIS feedback dashboard. Finally, the report evaluates SDG impacts alongside privacy, algorithmic bias, accountability, and cybersecurity risks with human-in-the-loop safeguards.","slideUrl":"https://docs.google.com/presentation/d/1D5MgUX_5a9sbdxP1cDoEcWHL-NSsFqD7X_G_eXh7UUY/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/bU3nQbB3KyUSq7zm6"},{"id":2,"name":"第 2 組","title":"夜市垃圾","members":"陳昱至、楊佳皓、紀韋廷、孫輊宸","abstract":"本報告針對夜市垃圾問題，界定系統邊界並查證網路報導的演算法偏見。透過因果迴路圖選定「源頭減量意識」與「AI偵測」為槓桿點，提出邊緣影像辨識垃圾桶與AI動態清運排程解方，並反思人文倫理裁量。","slideUrl":"https://docs.google.com/presentation/d/1IsoRwD-eRjvs5fvVAvDKEz7NcULCmPRQAVSNZDOW-Rc/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/Cp4UZ18vTqbDSD2V7"},{"id":3,"name":"第 3 組","title":"行人路障與無障礙陷阱","members":"林定緯、陳淯聖、劉翊蓁、楊鈞皓","abstract":"本報告聚焦斷頭人行道與佔用迫使行人走上車道之風險，以系統圖分析陳情延遲，並引據文獻闢謠道路縮減增車禍之偏見報導。全案以AI回報App與GIS熱點分析為槓桿點，結合安全導航改善危險路段。","slideUrl":"https://docs.google.com/presentation/d/1sCABevdYUmGzLTYBsIlWhGzaWjB0FLUZoO_MWvNsq-A/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/Cp4UZ18vTqbDSD2V7"},{"id":4,"name":"第 4 組","title":"空氣汙染-公民科學與開源互動平臺","members":"李珮綺、黃郁晴、石語婷、劉嘉銘","abstract":"本報告針對都市空污問題，界定涵蓋環境、社會與制度的系統邊界，並查證媒體誇大植物淨化空氣之偏誤。全案以公民協作開源互動平台為槓桿點，結合AI圖文分析與官方測站打造空污地圖，推動治理並防範假資料與資安風險。","slideUrl":"https://docs.google.com/presentation/d/1cqPLm5meWqAWH1XnwqzbOVk8G-N-gGcf2jRvdG86ezo/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/Cp4UZ18vTqbDSD2V7"},{"id":5,"name":"第 5 組","title":"空氣汙染","members":"沈承皓、楊翔任、唐盛昱、莊哲昇","abstract":"本報告界定台中市交通移動源與呼吸帶空污為系統邊界，查證媒體誤用氣象預測圖之偏誤，並以「交通壅塞度」為槓桿點。全案整合路側感測、GIS與AI推出避霾導航與動態綠燈波，並評估永續與隱私風險。","slideUrl":"https://docs.google.com/presentation/d/13QrhGUaY--9Wgd4F4V2nNxVpNIKTZtztlf-0vwsR8P0/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/Cp4UZ18vTqbDSD2V7"},{"id":6,"name":"第 6 組","title":"AI 工具造成溫室效應的科技解決方案——AI 算力碳足跡即時監測網站","members":"黃皇賓\n白智連\n蔡妙慧\n文子聰","abstract":"本報告針對AI算力耗能與溫室效應，建立系統動力學模型並辨證AI能耗偽科學報導，以養成低碳使用習慣為槓桿點。團隊開發算力碳足跡即時監測網站，串接台灣排碳係數具象化能耗，遏止數位垃圾並評估偏見風險。","slideUrl":"https://docs.google.com/presentation/d/1jwzlUK92pQwm0fnudyfl4V-19spNcf8El5GF_3MukCI/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/Cp4UZ18vTqbDSD2V7"},{"id":7,"name":"第 7 組","title":"臺中空氣汙染對健康狀態的影響","members":"陳鼎璿\n徐亦玄\n呂睿騰\n蔡惠卿","abstract":"本報告從台中居民空污過敏出發，釐清空污對健康與勞動力的因果迴路，並查證媒體誇大盆栽淨化空氣之偏誤。全案運用自迭代AI設計家電中控系統，結合AQI與行事曆優化清淨效率，並透過分享平台協助溯源。","slideUrl":"https://docs.google.com/presentation/d/1aJGAO4N7p5p6_z01hiAPjANwYdwAFfaVQOd-Wnv5Nkg/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/Cp4UZ18vTqbDSD2V7"},{"id":8,"name":"第 8 組","title":"遊蕩犬貓與野生動物保育衝突","members":"許芯韶 范歆 黃宥鈞 賈馥宇","abstract":"本報告探討戶外餵食與遊蕩犬貓獵捕野生動物之衝突，並辨證媒體盲目吹捧TNR減量之偽科學迷思。全案以「AI影像監測」為槓桿點，結合邊緣相機、聲光驅離、GIS熱區與AI派工，精準引導移除資源。","slideUrl":"https://docs.google.com/presentation/d/1qbF8Vv6huUkmsyftCTah0Ro4a9AHO9YlnCZZvPZV0ik/embed?start=false&loop=false&delayms=3000","formUrl":"https://forms.gle/Cp4UZ18vTqbDSD2V7"}]}</script>
+
+  <script>
+    // 預設資料結構
+    const DEFAULT_STATE = {
+      courseBadge: "115-1 期末專題發表與互評專區",
+      courseTitle: "115-1 期末專題發表與互評專區",
+      overviewSubtitle: "請點選下方各組分頁瀏覽簡報內容，並於右側（或下方）填寫該組的同儕互評表單。",
+      deadline: "今日 12:00 前",
+      theme: {
+        primary: "#1e3a5f",
+        dark: "#152944",
+        light: "#dce7f5",
+        border: "#9fb8d9",
+        pageBg: "#e5ebf3"
+      },
+      layout: "side", // 'side' (左右並排) 或 'stack' (上下排列)
+      rubricUrl: "",
+      rubricHtml: "",
+      rubricFileName: "",
+      groups: [
+        {
+          id: 1,
+          name: "第 1 組",
+          title: "Smart Household Waste Recycling with AI",
+          members: "鄭富財",
+          abstract: "This project addresses upstream household waste sorting inefficiencies in Taiwan through a 14-variable causal loop diagram, identifying sorting accuracy as the primary leverage point to break throwaway habits and overcome educational delays. After cross-checking media claims regarding AI sorting accuracy against academic literature, the team proposes a sustainable solution combining a point-of-disposal mobile AI assistant, camera- and weight-equipped smart community bins, and a GIS feedback dashboard. Finally, the report evaluates SDG impacts alongside privacy, algorithmic bias, accountability, and cybersecurity risks with human-in-the-loop safeguards.",
+          slideUrl: "",
+          formUrl: ""
+        },
+        {
+          id: 2,
+          name: "第 2 組",
+          title: "高齡者友善之社區共餐媒合平台",
+          members: "李思穎、周子豪、吳佳蓉",
+          abstract: "透過訪談在地長輩與社區志工，設計出大字體、語音輔助的共餐預約介面，解決獨居長者備餐不易與社交孤立之問題。",
+          slideUrl: "",
+          formUrl: ""
+        },
+        {
+          id: 3,
+          name: "第 3 組",
+          title: "短影音演算法對大學生注意力分散之影響研究",
+          members: "黃柏翰、蔡欣怡、鄭宇翔、許雅婷",
+          abstract: "透過問卷調查與眼動儀實驗，分析連續觀看短影音前後的閱讀專注度變化，並提出數位健康使用建議。",
+          slideUrl: "",
+          formUrl: ""
+        },
+        {
+          id: 4,
+          name: "第 4 組",
+          title: "循環杯租借站點最佳化配置模型",
+          members: "劉冠宇、楊舒涵、謝宗翰",
+          abstract: "運用地理資訊系統（GIS）與校園人流熱區分析，重新規劃校內外飲料店循環杯歸還機台位置，提升借還便利性。",
+          slideUrl: "",
+          formUrl: ""
+        },
+        {
+          id: 5,
+          name: "第 5 組",
+          title: "AI 輔助語言學習：情境式口說練習機器人",
+          members: "趙敏君、孫立誠、曾郁雯、賴俊傑",
+          abstract: "結合大型語言模型與語音辨識技術，打造模擬面試與旅遊情境的英文對話練習工具，提供即時文法與發音回饋。",
+          slideUrl: "",
+          formUrl: ""
+        },
+        {
+          id: 6,
+          name: "第 6 組",
+          title: "在地農產剩食再造：丑蔬果果乾品牌企劃",
+          members: "何承恩、羅佩珊、高志明",
+          abstract: "與在地小農合作收購外觀瑕疵但品質優良的水果，透過低溫烘焙技術延長保存期限，建立永續循環商業模式。",
+          slideUrl: "",
+          formUrl: ""
+        },
+        {
+          id: 7,
+          name: "第 7 組",
+          title: "公車即時到站擁擠度視覺化查詢系統",
+          members: "葉庭瑋、蘇柏宇、莊雅筑、梁家豪",
+          abstract: "整合開放資料與影像人數辨識技術，在公車動態系統中新增車廂擁擠度燈號，協助通勤族避開尖峰班次。",
+          slideUrl: "",
+          formUrl: ""
+        },
+        {
+          id: 8,
+          name: "第 8 組",
+          title: "極簡生活與大學生消費行為之關聯探討",
+          members: "潘怡君、范姜哲、顏嘉慧",
+          abstract: "針對近年興起的極簡主義風潮進行深度訪談，探討社群媒體分享文化如何影響年輕世代的購物決策與理財觀念。",
+          slideUrl: "",
+          formUrl: ""
+        }
+      ]
+    };
+
+    const STORAGE_KEY = "ta_peer_review_portal_v3";
+    const LEGACY_STORAGE_KEYS = ["ta_peer_review_portal_v2", "ta_peer_review_portal_v1"];
+    let appState = null;
+    let currentTab = "overview"; // 'overview' 或 1~8
+    let isEditing = false;
+
+    // 初始化資料：優先讀取匯出檔內嵌狀態，其次讀取瀏覽器暫存（含舊版相容）
+    function initState() {
+      let loaded = null;
+      try {
+        const embeddedEl = document.getElementById("embedded-state");
+        if (embeddedEl && embeddedEl.textContent.trim() !== "null" && embeddedEl.textContent.trim() !== "") {
+          loaded = JSON.parse(embeddedEl.textContent);
+        }
+      } catch (e) {
+        console.warn("Embedded state parse failed:", e);
+      }
+
+      if (!loaded) {
+        try {
+          let saved = localStorage.getItem(STORAGE_KEY);
+          if (!saved) {
+            for (const key of LEGACY_STORAGE_KEYS) {
+              saved = localStorage.getItem(key);
+              if (saved) break;
+            }
+          }
+          if (saved) loaded = JSON.parse(saved);
+        } catch (e) {
+          console.warn("LocalStorage parse failed:", e);
+        }
+      }
+
+      appState = loaded ? Object.assign({}, DEFAULT_STATE, loaded) : JSON.parse(JSON.stringify(DEFAULT_STATE));
+
+      // 僅將舊的 17:00 截止時間整句更新為「今日 12:00 前」
+      if (typeof appState.deadline === "string" && (appState.deadline.includes("17:00") || appState.deadline.includes("17：00"))) {
+        appState.deadline = "今日 12:00 前";
+      }
+
+      // 自動修正各組已儲存的 Google 簡報與表單網址為純播放/內嵌格式
+      if (Array.isArray(appState.groups)) {
+        appState.groups.forEach(g => {
+          if (g.slideUrl) g.slideUrl = normalizeSlideUrl(g.slideUrl);
+          if (g.formUrl) g.formUrl = normalizeFormUrl(g.formUrl);
+        });
+      }
+      if (appState.rubricUrl) {
+        appState.rubricUrl = normalizeSheetUrl(appState.rubricUrl);
+      }
+
+      saveState();
+    }
+
+    // 儲存狀態至瀏覽器暫存
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+      } catch (e) {
+        console.warn("LocalStorage save failed:", e);
+      }
+    }
+
+    // 將 Google 簡報或雲端 PDF 連結轉換為純瀏覽內嵌格式
+    function normalizeSlideUrl(rawUrl) {
+      if (!rawUrl) return "";
+      const url = rawUrl.trim();
+      const slideMatch = url.match(/docs\.google\.com\/presentation\/d\/([a-zA-Z0-9_-]+)/);
+      if (slideMatch && slideMatch[1]) {
+        return `https://docs.google.com/presentation/d/${slideMatch[1]}/embed?start=false&loop=false&delayms=3000`;
+      }
+      const driveMatch = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (driveMatch && driveMatch[1]) {
+        return `https://drive.google.com/file/d/${driveMatch[1]}/preview`;
+      }
+      return url;
+    }
+
+    // 將 Google 表單連結轉換為內嵌格式
+    function normalizeFormUrl(rawUrl) {
+      if (!rawUrl) return "";
+      const url = rawUrl.trim();
+      if (url.includes("docs.google.com/forms") && !url.includes("embedded=true")) {
+        const base = url.split("?")[0].replace(/\/edit$/, "/viewform");
+        return `${base}?embedded=true`;
+      }
+      return url;
+    }
+
+    // 將 Google 試算表或雲端 Excel 連結轉換為純瀏覽內嵌格式
+    function normalizeSheetUrl(rawUrl) {
+      if (!rawUrl) return "";
+      const url = rawUrl.trim();
+      const sheetMatch = url.match(/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+      if (sheetMatch && sheetMatch[1]) {
+        return `https://docs.google.com/spreadsheets/d/${sheetMatch[1]}/preview`;
+      }
+      const driveMatch = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (driveMatch && driveMatch[1]) {
+        return `https://drive.google.com/file/d/${driveMatch[1]}/preview`;
+      }
+      return url;
+    }
+
+    // 套用主題色與排版按鈕狀態
+    function applyTheme() {
+      const theme = Object.assign({}, DEFAULT_STATE.theme, appState.theme || {});
+      document.documentElement.style.setProperty("--primary", theme.primary);
+      document.documentElement.style.setProperty("--primary-dark", theme.dark || "#152944");
+      document.documentElement.style.setProperty("--primary-light", theme.light);
+      document.documentElement.style.setProperty("--primary-border", theme.border);
+      document.documentElement.style.setProperty("--page-bg", theme.pageBg || "#e5ebf3");
+
+      const badgeEl = document.getElementById("header-badge");
+      const deadlineEl = document.getElementById("header-deadline");
+      const footerEl = document.getElementById("footer-title");
+      if (badgeEl) badgeEl.textContent = appState.courseBadge;
+      if (deadlineEl) deadlineEl.textContent = appState.deadline;
+      if (footerEl) footerEl.textContent = appState.courseTitle;
+
+      const btnSide = document.getElementById("layout-btn-side");
+      const btnStack = document.getElementById("layout-btn-stack");
+      if (btnSide && btnStack) {
+        if (appState.layout === "side") {
+          btnSide.className = "px-2 py-0.5 rounded bg-sky-500 text-slate-950 font-semibold";
+          btnStack.className = "px-2 py-0.5 rounded text-slate-200 hover:bg-white/10";
+        } else {
+          btnSide.className = "px-2 py-0.5 rounded text-slate-200 hover:bg-white/10";
+          btnStack.className = "px-2 py-0.5 rounded bg-sky-500 text-slate-950 font-semibold";
+        }
+      }
+    }
+
+    function setTheme(primary, light, border, dark, pageBg) {
+      appState.theme = {
+        primary,
+        light,
+        border,
+        dark: dark || primary,
+        pageBg: pageBg || "#e5ebf3"
+      };
+      saveState();
+      applyTheme();
+    }
+
+    function setLayout(layoutMode) {
+      appState.layout = layoutMode;
+      saveState();
+      applyTheme();
+      renderMain();
+    }
+
+    // 切換編輯模式
+    function toggleEditMode() {
+      isEditing = !isEditing;
+      const toolbar = document.getElementById("ta-editor-toolbar");
+      const btnText = document.getElementById("btn-toggle-edit-text");
+      if (isEditing) {
+        document.body.classList.add("is-editing");
+        if (toolbar) toolbar.classList.remove("hidden");
+        if (btnText) btnText.textContent = "完成編輯";
+      } else {
+        document.body.classList.remove("is-editing");
+        if (toolbar) toolbar.classList.add("hidden");
+        if (btnText) btnText.textContent = "開啟編輯模式";
+      }
+      renderMain();
+    }
+
+    // 處理本地上傳 Excel 評分表
+    function handleExcelUpload(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = function (e) {
+        try {
+          const data = new Uint8Array(e.target.result);
+          const workbook = XLSX.read(data, { type: "array" });
+          const firstSheetName = workbook.SheetNames[0];
+          const worksheet = workbook.Sheets[firstSheetName];
+          const htmlTable = XLSX.utils.sheet_to_html(worksheet, { id: "rubric-table" });
+          appState.rubricHtml = htmlTable;
+          appState.rubricFileName = file.name;
+          appState.rubricUrl = "";
+          saveState();
+          renderMain();
+        } catch (err) {
+          console.error("Excel 解析失敗:", err);
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    }
+
+    // 更新共用的互評評分表雲端連結
+    function updateRubricUrl(rawValue) {
+      appState.rubricUrl = normalizeSheetUrl(rawValue);
+      if (appState.rubricUrl) {
+        appState.rubricHtml = "";
+        appState.rubricFileName = "";
+      }
+      saveState();
+      renderMain();
+    }
+
+    // 切換分頁
+    function switchTab(tabId) {
+      currentTab = tabId;
+      renderNav();
+      renderMain();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    // 渲染分頁導覽列
+    function renderNav() {
+      const navEl = document.getElementById("nav-tabs");
+      if (!navEl) return;
+
+      const overviewActive = currentTab === "overview";
+      let html = `
+        <button onclick="switchTab('overview')" class="px-3.5 py-1.5 rounded-lg text-sm font-semibold transition flex items-center gap-1.5 ${
+          overviewActive
+            ? "bg-white text-slate-900 shadow-sm"
+            : "text-white/85 hover:bg-white/15 hover:text-white"
+        }">
+          <span>總覽首頁</span>
+        </button>
+      `;
+
+      appState.groups.forEach(g => {
+        const isActive = currentTab === g.id;
+        const hasReady = Boolean(g.slideUrl && g.formUrl);
+        html += `
+          <button onclick="switchTab(${g.id})" class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition flex items-center gap-1.5 ${
+            isActive
+              ? "bg-white text-slate-900 shadow-sm font-semibold"
+              : "text-white/85 hover:bg-white/15 hover:text-white"
+          }">
+            <span>${escapeHtml(g.name)}</span>
+            ${hasReady ? `<span class="w-1.5 h-1.5 rounded-full ${isActive ? 'bg-emerald-600' : 'bg-emerald-300'}"></span>` : ''}
+          </button>
+        `;
+      });
+
+      navEl.innerHTML = html;
+    }
+
+    // 渲染主畫面內容
+    function renderMain() {
+      const mainEl = document.getElementById("app-main");
+      if (!mainEl) return;
+
+      const editableAttr = isEditing ? 'contenteditable="true"' : "";
+
+      if (currentTab === "overview") {
+        mainEl.innerHTML = renderOverview(editableAttr);
+      } else {
+        const group = appState.groups.find(g => g.id === Number(currentTab));
+        mainEl.innerHTML = group ? renderGroupDetail(group, editableAttr) : renderOverview(editableAttr);
+      }
+
+      if (isEditing) {
+        bindEditableEvents();
+      }
+    }
+
+    // 渲染總覽首頁
+    function renderOverview(editableAttr) {
+      const cardsHtml = appState.groups.map(g => {
+        const slideStatus = g.slideUrl
+          ? `<span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold">簡報已就緒</span>`
+          : `<span class="px-2 py-0.5 rounded bg-slate-200/80 text-slate-600 text-xs">待補簡報</span>`;
+        const formStatus = g.formUrl
+          ? `<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">表單已就緒</span>`
+          : `<span class="px-2 py-0.5 rounded bg-slate-200/80 text-slate-600 text-xs">待補表單</span>`;
+
+        return `
+          <div onclick="switchTab(${g.id})" class="group cursor-pointer bg-white theme-top-accent rounded-2xl border border-slate-300/80 hover:border-blue-500 p-5 shadow-md hover:shadow-xl transition flex flex-col justify-between">
+            <div>
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <span class="theme-bg text-white text-xs font-bold px-2.5 py-1 rounded-md shadow-xs">${escapeHtml(g.name)}</span>
+                <div class="flex items-center gap-1.5">${slideStatus}${formStatus}</div>
+              </div>
+              <h3 class="text-base font-bold text-slate-900 group-hover:text-blue-700 transition line-clamp-2 mb-1.5">${escapeHtml(g.title)}</h3>
+              <p class="text-xs text-slate-500 mb-3">組員：${escapeHtml(g.members)}</p>
+              <p class="text-xs text-slate-600 leading-relaxed line-clamp-3">${escapeHtml(g.abstract)}</p>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between text-xs font-bold theme-text">
+              <span>進入觀看簡報與互評</span>
+              <span class="group-hover:translate-x-1 transition-transform">→</span>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      return `
+        <section class="theme-hero text-white rounded-2xl p-6 sm:p-8 mb-8 shadow-lg">
+          <div class="max-w-3xl">
+            <span class="inline-block text-xs font-bold bg-white/15 border border-white/25 text-white px-2.5 py-0.5 rounded uppercase tracking-wider mb-3">期末成果發表總覽</span>
+            <h1 class="text-2xl sm:text-3xl font-extrabold text-white mb-3" ${editableAttr} data-edit-key="courseTitle">${escapeHtml(appState.courseTitle)}</h1>
+            <p class="text-sm sm:text-base text-slate-100/90 leading-relaxed" ${editableAttr} data-edit-key="overviewSubtitle">${escapeHtml(appState.overviewSubtitle)}</p>
+          </div>
+        </section>
+
+        <section>
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-lg font-extrabold text-slate-800 flex items-center gap-2">
+              <span class="w-2 h-5 rounded-full theme-bg"></span>
+              <span>各組報告傳送門（共 ${appState.groups.length} 組）</span>
+            </h2>
+            <span class="text-xs font-medium text-slate-600 bg-white/70 px-2.5 py-1 rounded-full border border-slate-300/70">點擊卡片進入該組專屬頁面</span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+            ${cardsHtml}
+          </div>
+        </section>
+      `;
+    }
+
+    // 渲染單一小組分頁
+    function renderGroupDetail(g, editableAttr) {
+      const idx = appState.groups.findIndex(item => item.id === g.id);
+      const prevGroup = idx > 0 ? appState.groups[idx - 1] : null;
+      const nextGroup = idx < appState.groups.length - 1 ? appState.groups[idx + 1] : null;
+
+      // 助教網址設定區塊（僅在編輯模式下顯示）
+      const urlConfigPanel = isEditing ? `
+        <div class="bg-blue-50 border border-blue-200 rounded-2xl p-5 mb-6 shadow-sm">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm font-bold text-blue-900 flex items-center gap-2">
+              <svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"/></svg>
+              <span>${escapeHtml(g.name)} 內嵌網址設定（貼上分享連結後會自動轉為純瀏覽模式）</span>
+            </h3>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">1. Google 簡報 / 雲端 PDF 連結</label>
+              <input type="text" value="${escapeHtml(g.slideUrl)}" onchange="updateGroupUrl(${g.id}, 'slideUrl', this.value)" placeholder="貼上 https://docs.google.com/presentation/d/..." class="w-full px-3 py-2 text-sm bg-white border border-blue-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">2. Google 互評表單連結</label>
+              <input type="text" value="${escapeHtml(g.formUrl)}" onchange="updateGroupUrl(${g.id}, 'formUrl', this.value)" placeholder="貼上 https://docs.google.com/forms/d/..." class="w-full px-3 py-2 text-sm bg-white border border-blue-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-emerald-800 mb-1">3. 互評評分表連結（8組共用）</label>
+              <input type="text" value="${escapeHtml(appState.rubricUrl || '')}" onchange="updateRubricUrl(this.value)" placeholder="貼上 Google 試算表或雲端 Excel 連結..." class="w-full px-3 py-2 text-sm bg-white border border-emerald-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+            </div>
+          </div>
+        </div>
+      ` : "";
+
+      const slideContent = g.slideUrl
+        ? `<iframe src="${escapeHtml(g.slideUrl)}" class="w-full h-[460px] sm:h-[520px] rounded-xl border border-slate-200 bg-slate-900" allowfullscreen="true" mozallowfullscreen="true" webkitallowfullscreen="true">載入中…</iframe>`
+        : `<div class="w-full h-[380px] rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-center p-6">
+            <p class="text-sm font-semibold text-slate-600">尚未設定 ${escapeHtml(g.name)} 的報告簡報</p>
+            <p class="text-xs text-slate-400 mt-1">助教可開啟右上角「開啟編輯模式」貼上 Google 簡報或 PDF 分享網址</p>
+          </div>`;
+
+      const formContent = g.formUrl
+        ? `<iframe src="${escapeHtml(g.formUrl)}" class="w-full h-[460px] sm:h-[520px] rounded-xl border border-slate-200 bg-white" frameborder="0" marginheight="0" marginwidth="0">載入中…</iframe>`
+        : `<div class="w-full h-[380px] rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-center p-6">
+            <p class="text-sm font-semibold text-slate-600">尚未設定 ${escapeHtml(g.name)} 的互評表單</p>
+            <p class="text-xs text-slate-400 mt-1">助教可開啟右上角「開啟編輯模式」貼上 Google 表單分享網址</p>
+          </div>`;
+
+      const gridClass = appState.layout === "side"
+        ? "grid grid-cols-1 lg:grid-cols-12 gap-6"
+        : "flex flex-col gap-6";
+      const slideColClass = appState.layout === "side" ? "lg:col-span-7" : "w-full";
+      const formColClass = appState.layout === "side" ? "lg:col-span-5" : "w-full";
+
+      // 下方互評評分規準表區塊（支援雲端試算表連結或本地上傳 Excel）
+      const hasRubric = Boolean(appState.rubricUrl || appState.rubricHtml);
+      const rubricBody = appState.rubricUrl
+        ? `<iframe src="${escapeHtml(appState.rubricUrl)}" class="w-full h-[520px] rounded-xl border border-slate-200 bg-white" frameborder="0">載入中…</iframe>`
+        : `<div class="rubric-table-wrapper overflow-x-auto max-h-[560px] overflow-y-auto rounded-xl border border-slate-200">${appState.rubricHtml}</div>`;
+
+      const rubricSection = hasRubric ? `
+        <section class="mt-8 bg-white theme-top-accent rounded-2xl border border-slate-300/80 p-6 shadow-md">
+          <div class="flex flex-wrap items-center justify-between gap-3 pb-4 mb-4 border-b border-slate-200">
+            <div class="flex items-center gap-2.5">
+              <span class="w-2.5 h-6 rounded-full theme-bg"></span>
+              <h2 class="text-lg font-bold text-slate-800">互評評分規準表</h2>
+              ${appState.rubricFileName ? `<span class="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">${escapeHtml(appState.rubricFileName)}</span>` : ''}
+            </div>
+            ${isEditing ? `
+              <div class="flex flex-wrap items-center gap-2">
+                <input type="text" value="${escapeHtml(appState.rubricUrl || '')}" onchange="updateRubricUrl(this.value)" placeholder="或貼上 Google 試算表連結..." class="px-3 py-1 text-xs bg-slate-50 border border-slate-300 rounded-lg w-60 focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+                <label class="cursor-pointer px-3 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-medium transition">
+                  上傳 Excel 檔
+                  <input type="file" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleExcelUpload(event)" />
+                </label>
+              </div>
+            ` : ''}
+          </div>
+          ${rubricBody}
+        </section>
+      ` : (isEditing ? `
+        <section class="mt-8 bg-white/80 rounded-2xl border-2 border-dashed border-slate-400 p-6 text-center">
+          <p class="text-sm font-semibold text-slate-700">尚未設定互評評分規準表（8組共用）</p>
+          <p class="text-xs text-slate-500 mt-1 mb-4">你可以直接貼上 Google 試算表 / 雲端 Excel 分享連結，或從電腦上傳 .xlsx 檔案。</p>
+          <div class="max-w-xl mx-auto flex flex-col sm:flex-row items-center justify-center gap-2.5">
+            <input type="text" value="" onchange="updateRubricUrl(this.value)" placeholder="貼上 Google 試算表或雲端 Excel 分享連結..." class="w-full sm:flex-1 px-3.5 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+            <label class="shrink-0 inline-flex items-center gap-1.5 cursor-pointer px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition">
+              <span>或上傳 Excel 檔案</span>
+              <input type="file" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleExcelUpload(event)" />
+            </label>
+          </div>
+        </section>
+      ` : "");
+
+      return `
+        ${urlConfigPanel}
+
+        <!-- 上方：專題簡介卡片 -->
+        <section class="bg-white theme-top-accent border border-slate-300/80 rounded-2xl p-6 sm:p-7 mb-6 shadow-md">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div class="flex items-center gap-2.5">
+              <span class="theme-bg text-white text-xs font-bold px-3 py-1 rounded-md">${escapeHtml(g.name)}</span>
+              <span class="text-xs font-semibold text-slate-600">組員名單：<span class="text-slate-900" ${editableAttr} data-group-id="${g.id}" data-field="members">${escapeHtml(g.members)}</span></span>
+            </div>
+            <button onclick="switchTab('overview')" class="text-xs font-semibold theme-text hover:underline">← 返回總覽首頁</button>
+          </div>
+          <h1 class="text-xl sm:text-2xl font-extrabold text-slate-900 mb-3" ${editableAttr} data-group-id="${g.id}" data-field="title">${escapeHtml(g.title)}</h1>
+          <div class="theme-light-bg rounded-xl p-4 border theme-border">
+            <div class="text-xs font-bold theme-text uppercase tracking-wider mb-1">專題核心摘要</div>
+            <p class="text-sm text-slate-800 leading-relaxed" ${editableAttr} data-group-id="${g.id}" data-field="abstract">${escapeHtml(g.abstract)}</p>
+          </div>
+        </section>
+
+        <!-- 中間：左上簡報 + 右上互評表單 -->
+        <section class="${gridClass}">
+          <div class="${slideColClass} bg-white rounded-2xl border border-slate-300/80 p-5 shadow-md flex flex-col">
+            <div class="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
+              <h2 class="text-base font-bold text-slate-800 flex items-center gap-2">
+                <span class="w-2 h-5 rounded-full theme-bg"></span>
+                <span>報告簡報瀏覽</span>
+              </h2>
+              ${g.slideUrl ? `<a href="${escapeHtml(g.slideUrl)}" target="_blank" rel="noopener" class="text-xs theme-text hover:underline font-semibold">新視窗開啟 ↗</a>` : ''}
+            </div>
+            <div class="flex-1">${slideContent}</div>
+          </div>
+
+          <div class="${formColClass} bg-white rounded-2xl border border-slate-300/80 p-5 shadow-md flex flex-col">
+            <div class="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
+              <h2 class="text-base font-bold text-slate-800 flex items-center gap-2">
+                <span class="w-2 h-5 rounded-full bg-emerald-600"></span>
+                <span>小組同儕互評表單</span>
+              </h2>
+              ${g.formUrl ? `<a href="${escapeHtml(g.formUrl)}" target="_blank" rel="noopener" class="text-xs text-emerald-700 hover:underline font-semibold">新視窗填寫 ↗</a>` : ''}
+            </div>
+            <div class="flex-1">${formContent}</div>
+          </div>
+        </section>
+
+        <!-- 下方：全寬互評評分規準表 -->
+        ${rubricSection}
+
+        <!-- 底部上下組切換按鈕 -->
+        <div class="mt-8 pt-6 border-t border-slate-300/80 flex items-center justify-between">
+          <div>
+            ${prevGroup ? `<button onclick="switchTab(${prevGroup.id})" class="px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-sm font-semibold text-slate-700 shadow-sm transition">← 上一組（${escapeHtml(prevGroup.name)}）</button>` : ''}
+          </div>
+          <div>
+            ${nextGroup ? `<button onclick="switchTab(${nextGroup.id})" class="px-4 py-2 rounded-xl theme-bg hover:opacity-90 text-sm font-semibold text-white shadow-sm transition">下一組（${escapeHtml(nextGroup.name)}） →</button>` : `<button onclick="switchTab('overview')" class="px-4 py-2 rounded-xl theme-bg hover:opacity-90 text-sm font-semibold text-white shadow-sm transition">完成瀏覽，返回總覽首頁</button>`}
+          </div>
+        </div>
+      `;
+    }
+
+    // 綁定 contenteditable 文字即時儲存
+    function bindEditableEvents() {
+      document.querySelectorAll('[contenteditable="true"]').forEach(el => {
+        el.addEventListener("blur", function () {
+          const globalKey = this.getAttribute("data-edit-key");
+          const groupId = this.getAttribute("data-group-id");
+          const field = this.getAttribute("data-field");
+          const val = this.innerText.trim();
+
+          if (globalKey) {
+            appState[globalKey] = val;
+          } else if (groupId && field) {
+            const grp = appState.groups.find(g => g.id === Number(groupId));
+            if (grp) grp[field] = val;
+          }
+          saveState();
+          renderMain();
+        });
+      });
+    }
+
+    function updateGroupUrl(groupId, field, rawValue) {
+      const grp = appState.groups.find(g => g.id === groupId);
+      if (!grp) return;
+      if (field === "slideUrl") {
+        grp.slideUrl = normalizeSlideUrl(rawValue);
+      } else if (field === "formUrl") {
+        grp.formUrl = normalizeFormUrl(rawValue);
+      }
+      saveState();
+      renderNav();
+      renderMain();
+    }
+
+    function resetDefaultData() {
+      appState = JSON.parse(JSON.stringify(DEFAULT_STATE));
+      saveState();
+      applyTheme();
+      renderAll();
+    }
+
+    function openExportModal() {
+      const modal = document.getElementById("export-modal");
+      if (modal) modal.classList.remove("hidden");
+    }
+
+    function closeExportModal() {
+      const modal = document.getElementById("export-modal");
+      if (modal) modal.classList.add("hidden");
+    }
+
+    // 匯出獨立 HTML 檔案（isStudentVersion = true 時完全移除助教編輯與彈跳視窗）
+    function exportHTML(isStudentVersion) {
+      closeExportModal();
+      if (isEditing) {
+        isEditing = false;
+        document.body.classList.remove("is-editing");
+      }
+      currentTab = "overview";
+      renderAll();
+
+      // 複製整份文件 DOM 以進行乾淨打包
+      const docClone = document.documentElement.cloneNode(true);
+      docClone.querySelector("body").classList.remove("is-editing");
+
+      // 將最新資料寫入 embedded-state
+      const embeddedScript = docClone.querySelector("#embedded-state");
+      if (embeddedScript) {
+        embeddedScript.textContent = JSON.stringify(appState);
+      }
+
+      if (isStudentVersion) {
+        const headerControls = docClone.querySelector("#ta-header-controls");
+        const editorToolbar = docClone.querySelector("#ta-editor-toolbar");
+        const exportModal = docClone.querySelector("#export-modal");
+        if (headerControls) headerControls.remove();
+        if (editorToolbar) editorToolbar.remove();
+        if (exportModal) exportModal.remove();
+      } else {
+        const toolbar = docClone.querySelector("#ta-editor-toolbar");
+        const modal = docClone.querySelector("#export-modal");
+        if (toolbar) toolbar.classList.add("hidden");
+        if (modal) modal.classList.add("hidden");
+      }
+
+      const finalHtml = "<!DOCTYPE html>\n" + docClone.outerHTML;
+      const blob = new Blob([finalHtml], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = isStudentVersion ? "期末專題互評網站_學生正式版.html" : "期末專題互評網站_助教備份版.html";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+    }
+
+    function renderAll() {
+      applyTheme();
+      renderNav();
+      renderMain();
+    }
+
+    // 啟動應用
+    initState();
+    renderAll();
+  </script>
+
+</body></html>
